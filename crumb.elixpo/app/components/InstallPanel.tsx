@@ -99,7 +99,7 @@ export function InstallPanel({ initialPlatform, version }: { initialPlatform: Pl
       id={panelId}
       role="tabpanel"
       aria-labelledby={tabId(platform)}
-      className="install-panel"
+      className="install-panel-body"
     >
       <div className="install-methods" role="radiogroup" aria-label="Install method">
         {methods.map((item, index) => <button
