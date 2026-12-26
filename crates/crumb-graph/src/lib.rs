@@ -460,13 +460,15 @@ impl ProjectGraph {
                 } else {
                     &edge.source
                 };
+                if selected.contains(next) {
+                    continue;
+                }
                 if selected.len() == self.limits.max_results {
                     truncated = true;
                     break;
                 }
-                if selected.insert(next.clone()) {
-                    queue.push_back((next.clone(), level + 1));
-                }
+                selected.insert(next.clone());
+                queue.push_back((next.clone(), level + 1));
             }
         }
         self.evidence(&selected, truncated)
@@ -537,13 +539,15 @@ impl ProjectGraph {
                 connected && dependency_relation(&edge.relation)
             }) {
                 let next = if reverse { &edge.source } else { &edge.target };
+                if selected.contains(next) {
+                    continue;
+                }
                 if selected.len() == self.limits.max_results {
                     truncated = true;
                     break;
                 }
-                if selected.insert(next.clone()) {
-                    queue.push_back((next.clone(), depth + 1));
-                }
+                selected.insert(next.clone());
+                queue.push_back((next.clone(), depth + 1));
             }
         }
         self.evidence(&selected, truncated)
@@ -828,6 +832,28 @@ mod tests {
         assert_eq!(graph.shortest_path("a", "b").nodes.len(), 2);
         assert_eq!(graph.dependencies("a").nodes.len(), 2);
         assert_eq!(graph.impact("b").nodes.len(), 2);
+    }
+
+    #[test]
+    fn repeated_edges_at_the_limit_are_not_truncation() {
+        let (workspace, graph_path) = fixture();
+        fs::write(
+            &graph_path,
+            br#"{"graph":{"schema_version":1,"graphify_version":"0.9.92"},
+                "nodes":[{"id":"a","label":"a"},{"id":"b","label":"b"}],
+                "links":[{"source":"a","target":"b","relation":"calls"},
+                         {"source":"a","target":"b","relation":"imports"},
+                         {"source":"b","target":"a","relation":"calls"}]}"#,
+        )
+        .expect("cycle fixture");
+        let limits = GraphLimits {
+            max_results: 2,
+            ..GraphLimits::default()
+        };
+        let graph = ProjectGraph::load(workspace.path(), &graph_path, limits).expect("graph");
+        assert!(!graph.neighborhood("a", 2).truncated);
+        assert!(!graph.dependencies("a").truncated);
+        assert!(!graph.impact("a").truncated);
     }
 
     #[test]
