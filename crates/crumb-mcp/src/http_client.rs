@@ -16,13 +16,15 @@ use reqwest::{Client, Response};
 use serde_json::{Value, json};
 
 use crate::client::{
-    DiscoveredTool, McpDiagnostic, parse_tool, parse_tool_output, redacted_error,
+    DiscoveredTool, McpDiagnostic, parse_tool_output, parse_tools, redacted_error,
     validate_component,
 };
 use crate::oauth::{OAuthBearer, OAuthTokenStore, SIGN_IN_REQUIRED};
 
 pub(crate) const PROTOCOL_VERSION: &str = "2025-11-25";
 const SESSION_HEADER: &str = "mcp-session-id";
+/// Upper bound on `tools/list` pages, so a server cannot loop discovery.
+const MAX_TOOL_PAGES: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 pub struct StreamableHttpLimits {
@@ -38,7 +40,7 @@ impl Default for StreamableHttpLimits {
             startup_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             max_response_bytes: 1024 * 1024,
-            max_tools: 128,
+            max_tools: 256,
         }
     }
 }
@@ -67,7 +69,7 @@ where
                 .as_deref()
                 .context("external MCP HTTP URL is missing")
                 .and_then(|url| OAuthBearer::load(url, Arc::clone(oauth_store)))
-                .map(|bearer| Some(Bearer::OAuth(bearer)))
+                .map(|bearer| Some(Bearer::OAuth(Box::new(bearer))))
         } else {
             server
                 .credential
@@ -101,7 +103,7 @@ fn diagnostic(server: &McpServer, error: &anyhow::Error) -> McpDiagnostic {
 /// How requests to one server are authorized.
 enum Bearer {
     Static(SecretString),
-    OAuth(OAuthBearer),
+    OAuth(Box<OAuthBearer>),
 }
 
 impl Bearer {
@@ -124,6 +126,19 @@ impl fmt::Display for Unauthorized {
 }
 
 impl std::error::Error for Unauthorized {}
+
+/// The server answered `404` to a request that carried a session ID: the
+/// session is gone and a new one must be initialized.
+#[derive(Debug)]
+struct SessionExpired;
+
+impl fmt::Display for SessionExpired {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("external MCP session expired")
+    }
+}
+
+impl std::error::Error for SessionExpired {}
 
 fn register_server(
     host: &mut ToolHost,
@@ -166,6 +181,7 @@ fn register_tool(
             risk: RiskClass::NetworkAccess,
             transport: ToolTransport::Mcp {
                 server_id: server.id.clone(),
+                hints: tool.hints,
             },
         },
         Arc::new(HttpToolHandler {
@@ -223,37 +239,45 @@ impl StreamableHttpClient {
     }
 
     fn initialize(&self) -> Result<()> {
-        let result = self.request(
-            "initialize",
-            &json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "crumb", "version": env!("CARGO_PKG_VERSION")}
-            }),
-            self.limits.startup_timeout,
-            &CancellationToken::default(),
-        )?;
-        if result.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION) {
-            bail!("external MCP protocol version is invalid");
-        }
-        self.notification("notifications/initialized", &json!({}))
+        let _guard = self
+            .request_lock
+            .lock()
+            .map_err(|_| anyhow!("external MCP HTTP request state is unavailable"))?;
+        self.handshake()
     }
 
+    /// Lists every tool, following `nextCursor` until the server stops.
     fn discover(&self) -> Result<Vec<DiscoveredTool>> {
-        let result = self.request(
-            "tools/list",
-            &json!({}),
-            self.limits.startup_timeout,
-            &CancellationToken::default(),
-        )?;
-        let tools = result
-            .get("tools")
-            .and_then(Value::as_array)
-            .context("external MCP tool list is malformed")?;
-        if tools.len() > self.limits.max_tools {
-            bail!("external MCP advertised too many tools");
+        let mut tools = Vec::new();
+        let mut cursors = BTreeSet::new();
+        let mut params = json!({});
+        loop {
+            let result = self.request(
+                "tools/list",
+                &params,
+                self.limits.startup_timeout,
+                &CancellationToken::default(),
+            )?;
+            let page = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .context("external MCP tool list is malformed")?;
+            if tools.len() + page.len() > self.limits.max_tools {
+                bail!("external MCP advertised too many tools");
+            }
+            tools.extend(parse_tools(page));
+            match result.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(tools),
+                Some(Value::String(cursor))
+                    if !cursor.is_empty()
+                        && cursors.len() < MAX_TOOL_PAGES
+                        && cursors.insert(cursor.clone()) =>
+                {
+                    params = json!({"cursor": cursor});
+                }
+                Some(_) => bail!("external MCP tool list pagination is invalid"),
+            }
         }
-        tools.iter().map(parse_tool).collect()
     }
 
     fn call(
@@ -282,6 +306,44 @@ impl StreamableHttpClient {
             .request_lock
             .lock()
             .map_err(|_| anyhow!("external MCP HTTP request state is unavailable"))?;
+        match self.exchange(method, params, timeout, cancellation) {
+            // The server ended the session without acting on the request:
+            // start a new one, as the transport requires, and send it again.
+            Err(error) if error.is::<SessionExpired>() && method != "initialize" => {
+                self.clear_session()?;
+                self.handshake()?;
+                self.exchange(method, params, timeout, cancellation)
+            }
+            result => result,
+        }
+    }
+
+    /// Sends `initialize` and `notifications/initialized`; the caller holds
+    /// the request lock.
+    fn handshake(&self) -> Result<()> {
+        let result = self.exchange(
+            "initialize",
+            &json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "crumb", "version": env!("CARGO_PKG_VERSION")}
+            }),
+            self.limits.startup_timeout,
+            &CancellationToken::default(),
+        )?;
+        if result.get("protocolVersion").and_then(Value::as_str) != Some(PROTOCOL_VERSION) {
+            bail!("external MCP protocol version is invalid");
+        }
+        self.notification("notifications/initialized", &json!({}))
+    }
+
+    fn exchange(
+        &self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let message = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let retry_safe = matches!(method, "initialize" | "tools/list");
@@ -397,6 +459,14 @@ impl StreamableHttpClient {
         Ok(true)
     }
 
+    fn clear_session(&self) -> Result<()> {
+        *self
+            .session_id
+            .lock()
+            .map_err(|_| anyhow!("external MCP HTTP session state is unavailable"))? = None;
+        Ok(())
+    }
+
     fn update_session(&self, session_id: Option<String>) -> Result<()> {
         if let Some(session_id) = session_id {
             *self
@@ -468,6 +538,9 @@ async fn perform_request(
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(anyhow::Error::new(Unauthorized));
+    }
+    if status == reqwest::StatusCode::NOT_FOUND && session_id.is_some() {
+        return Err(anyhow::Error::new(SessionExpired));
     }
     if !status.is_success() {
         bail!("external MCP HTTP request failed with status {status}");
@@ -573,6 +646,11 @@ mod tests {
         HoldHeaders(&'static str),
         StreamThenHold(&'static str),
         DropFirst(&'static str),
+        /// Answers `404` to the first request for this method, as a server
+        /// does after it drops the session.
+        ExpireSessionOnFirst(&'static str),
+        /// Splits `tools/list` over two pages.
+        Paginate,
     }
 
     struct FixtureSignals<'a> {
@@ -733,29 +811,7 @@ mod tests {
         };
         let _ = fixture.requests.send(method.to_owned());
 
-        if let FixtureBehavior::DropFirst(drop_method) = behavior
-            && method == drop_method
-            && attempt == 1
-        {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-            return;
-        }
-        if let FixtureBehavior::HoldHeaders(held_method) = behavior
-            && method == held_method
-        {
-            report_connection_close(stream, fixture.connections_closed);
-            return;
-        }
-        if let FixtureBehavior::StreamThenHold(held_method) = behavior
-            && method == held_method
-        {
-            let body = b"{\"jsonrpc\":\"2.0\",";
-            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 256\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(response);
-            let _ = stream.write_all(body);
-            let _ = stream.flush();
-            let _ = fixture.chunks_sent.send(());
-            report_connection_close(stream, fixture.connections_closed);
+        if answer_with_behavior(stream, fixture, behavior, method, attempt) {
             return;
         }
         if let Some((redirect_method, location)) = redirect
@@ -791,6 +847,18 @@ mod tests {
                 let _ = stream.shutdown(std::net::Shutdown::Write);
                 return;
             }
+            "tools/list" if matches!(behavior, FixtureBehavior::Paginate) => {
+                let cursor = message.pointer("/params/cursor").and_then(Value::as_str);
+                let (name, next) = match cursor {
+                    None => ("echo", json!("page-2")),
+                    Some("page-2") => ("second", Value::Null),
+                    Some(_) => return,
+                };
+                json!({
+                    "jsonrpc":"2.0", "id":id,
+                    "result":{"tools":[{"name":name,"description":"fixture","inputSchema":{"type":"object"}}],"nextCursor":next}
+                })
+            }
             "tools/list" => json!({
                 "jsonrpc":"2.0", "id":id,
                 "result":{"tools":[{"name":"echo","description":"fixture","inputSchema":{"type":"object"}}]}
@@ -808,6 +876,52 @@ mod tests {
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.write_all(&encoded);
+    }
+
+    /// Applies a fixture behavior that replaces the normal answer; `true`
+    /// when the request has been answered.
+    fn answer_with_behavior(
+        stream: &mut TcpStream,
+        fixture: &FixtureSignals<'_>,
+        behavior: FixtureBehavior,
+        method: &str,
+        attempt: usize,
+    ) -> bool {
+        if let FixtureBehavior::DropFirst(drop_method) = behavior
+            && method == drop_method
+            && attempt == 1
+        {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return true;
+        }
+        if let FixtureBehavior::ExpireSessionOnFirst(expired_method) = behavior
+            && method == expired_method
+            && attempt == 1
+        {
+            let _ = stream.write_all(
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            return true;
+        }
+        if let FixtureBehavior::HoldHeaders(held_method) = behavior
+            && method == held_method
+        {
+            report_connection_close(stream, fixture.connections_closed);
+            return true;
+        }
+        if let FixtureBehavior::StreamThenHold(held_method) = behavior
+            && method == held_method
+        {
+            let body = b"{\"jsonrpc\":\"2.0\",";
+            let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 256\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(response);
+            let _ = stream.write_all(body);
+            let _ = stream.flush();
+            let _ = fixture.chunks_sent.send(());
+            report_connection_close(stream, fixture.connections_closed);
+            return true;
+        }
+        false
     }
 
     fn report_connection_close(stream: &mut TcpStream, closed: &mpsc::SyncSender<bool>) {
@@ -1227,6 +1341,60 @@ mod tests {
     }
 
     #[test]
+    fn discovery_follows_every_tool_page() {
+        let fixture = Fixture::start_with_behavior(false, FixtureBehavior::Paginate);
+        let tools =
+            StreamableHttpClient::connect(&fixture.url, None, StreamableHttpLimits::default())
+                .expect("client connects")
+                .discover()
+                .expect("paginated discovery");
+        assert_eq!(tools.len(), 2, "both pages are discovered");
+
+        let limited = StreamableHttpLimits {
+            max_tools: 1,
+            ..StreamableHttpLimits::default()
+        };
+        assert!(
+            StreamableHttpClient::connect(&fixture.url, None, limited)
+                .expect("client connects")
+                .discover()
+                .is_err(),
+            "the tool limit counts every page"
+        );
+    }
+
+    #[test]
+    fn an_expired_session_is_initialized_again() {
+        let fixture = Fixture::start_with_behavior(
+            false,
+            FixtureBehavior::ExpireSessionOnFirst("tools/call"),
+        );
+        let client =
+            StreamableHttpClient::connect(&fixture.url, None, StreamableHttpLimits::default())
+                .expect("client connects");
+        client
+            .call("echo", &json!({}), &CancellationToken::default())
+            .expect("the call succeeds on a new session");
+        let methods = fixture.methods.lock().expect("fixture methods").clone();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "notifications/initialized",
+                "tools/call",
+                "initialize",
+                "notifications/initialized",
+                "tools/call",
+            ]
+        );
+        assert_eq!(
+            fixture.calls.load(Ordering::Relaxed),
+            1,
+            "the tool ran once"
+        );
+    }
+
+    #[test]
     fn retries_only_idempotent_mcp_requests() {
         let discovery_fixture =
             Fixture::start_with_behavior(false, FixtureBehavior::DropFirst("tools/list"));
@@ -1282,6 +1450,26 @@ mod tests {
         assert_eq!(
             parse_sse(body, 7).expect("valid SSE response")["id"],
             json!(7)
+        );
+    }
+
+    #[test]
+    fn duplicate_server_ids_report_a_tool_namespace_collision_diagnostic() {
+        let fixture = Fixture::start(false);
+        let mut host = ToolHost::default();
+        let diagnostics = register_streamable_http_servers(
+            &mut host,
+            &[fixture.server(), fixture.server()],
+            StreamableHttpLimits::default(),
+            &no_sign_ins(),
+            |_| unreachable!("fixture has no credential"),
+        );
+        assert_eq!(
+            diagnostics,
+            vec![McpDiagnostic {
+                server_id: "remote".to_owned(),
+                message: "external MCP tool namespace collision".to_owned(),
+            }]
         );
     }
 }

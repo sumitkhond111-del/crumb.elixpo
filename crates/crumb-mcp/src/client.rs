@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use crumb_agent::{
-    CancellationToken, McpServer, McpTransport, RiskClass, ToolDescriptor, ToolHandler, ToolHost,
-    ToolOutput, ToolTransport,
+    CancellationToken, McpServer, McpToolHints, McpTransport, RiskClass, ToolDescriptor,
+    ToolHandler, ToolHost, ToolOutput, ToolTransport,
 };
 use serde_json::{Value, json};
 
@@ -32,7 +32,7 @@ impl Default for StdioMcpLimits {
             request_timeout: Duration::from_secs(30),
             shutdown_timeout: Duration::from_secs(2),
             max_frame_bytes: 1024 * 1024,
-            max_tools: 128,
+            max_tools: 256,
         }
     }
 }
@@ -99,6 +99,7 @@ fn register_server(
             risk: RiskClass::ProcessExecution,
             transport: ToolTransport::Mcp {
                 server_id: server.id.clone(),
+                hints: tool.hints,
             },
         };
         host.register(
@@ -116,6 +117,8 @@ pub(crate) struct DiscoveredTool {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) input_schema: Value,
+    /// The server's `annotations` hints; untrusted, see [`McpToolHints`].
+    pub(crate) hints: McpToolHints,
 }
 
 struct StdioMcpClient {
@@ -230,7 +233,7 @@ impl StdioMcpClient {
         if tools.len() > self.limits.max_tools {
             bail!("external MCP advertised too many tools");
         }
-        tools.iter().map(parse_tool).collect()
+        Ok(parse_tools(tools))
     }
 
     fn call(
@@ -357,13 +360,12 @@ pub(crate) fn parse_tool(value: &Value) -> Result<DiscoveredTool> {
         .and_then(Value::as_str)
         .context("external MCP tool name is missing")?;
     validate_component(name, "tool name")?;
-    let description = value
-        .get("description")
-        .and_then(Value::as_str)
-        .unwrap_or("External MCP tool");
-    if description.len() > 2048 || description.chars().any(char::is_control) {
-        bail!("external MCP tool description is invalid");
-    }
+    let description = tool_description(
+        value
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("External MCP tool"),
+    );
     let input_schema = value
         .get("inputSchema")
         .cloned()
@@ -373,9 +375,41 @@ pub(crate) fn parse_tool(value: &Value) -> Result<DiscoveredTool> {
     }
     Ok(DiscoveredTool {
         name: name.to_owned(),
-        description: description.to_owned(),
+        description,
         input_schema,
+        hints: McpToolHints::from_annotations(value.get("annotations")),
     })
+}
+
+/// Most servers write multi-line descriptions, so newlines and tabs stay;
+/// other control characters (terminal escapes) become spaces and long text
+/// is cut to [`MAX_TOOL_DESCRIPTION_BYTES`].
+fn tool_description(raw: &str) -> String {
+    let mut description = String::with_capacity(raw.len().min(MAX_TOOL_DESCRIPTION_BYTES));
+    for character in raw.chars() {
+        let character = if character.is_control() && !matches!(character, '\n' | '\t') {
+            ' '
+        } else {
+            character
+        };
+        if description.len() + character.len_utf8() > MAX_TOOL_DESCRIPTION_BYTES - '…'.len_utf8()
+        {
+            description.push('…');
+            break;
+        }
+        description.push(character);
+    }
+    description
+}
+
+const MAX_TOOL_DESCRIPTION_BYTES: usize = 2048;
+
+/// Parses a `tools/list` page, leaving out tools Crumb cannot use (unsafe
+/// names, oversized schemas) instead of failing the whole server.
+pub(crate) fn parse_tools(page: &[Value]) -> Vec<DiscoveredTool> {
+    page.iter()
+        .filter_map(|tool| parse_tool(tool).ok())
+        .collect()
 }
 
 pub(crate) fn parse_tool_output(result: &Value, maximum: usize) -> Result<ToolOutput> {
@@ -436,14 +470,178 @@ fn read_frame(reader: &mut dyn BufRead, maximum: usize) -> Result<Option<Vec<u8>
     Ok(Some(frame))
 }
 
+// Match Crumb's own structured failure reasons before falling back to
+// broad redaction buckets so distinct causes remain distinguishable
+// without echoing untrusted payloads.
+const SPECIFIC_REDACTION_REASONS: &[(&str, &str)] = &[
+    (
+        "external MCP recursive launch is invalid",
+        "external MCP recursive launch is invalid",
+    ),
+    (
+        "external MCP tool namespace collision",
+        "external MCP tool namespace collision",
+    ),
+    (
+        "MCP limits must be positive",
+        "external MCP limits must be positive",
+    ),
+    (
+        "external MCP server is unavailable",
+        "external MCP server is unavailable",
+    ),
+    (
+        "external MCP stdin unavailable",
+        "external MCP stdin unavailable",
+    ),
+    (
+        "external MCP stdout unavailable",
+        "external MCP stdout unavailable",
+    ),
+    (
+        "external MCP returned malformed JSON",
+        "external MCP malformed",
+    ),
+    (
+        "failed to start external MCP response reader",
+        "external MCP response reader failed",
+    ),
+    (
+        "external MCP protocol version is invalid",
+        "external MCP protocol version is invalid",
+    ),
+    (
+        "external MCP tool list is malformed",
+        "external MCP tool list is malformed",
+    ),
+    (
+        "external MCP advertised too many tools",
+        "external MCP too many tools",
+    ),
+    (
+        "external MCP request state is unavailable",
+        "external MCP request state is unavailable",
+    ),
+    (
+        "external MCP response state is unavailable",
+        "external MCP response state is unavailable",
+    ),
+    (
+        "external MCP input state is unavailable",
+        "external MCP input state is unavailable",
+    ),
+    ("external MCP request cancelled", "external MCP cancelled"),
+    ("external MCP request timed out", "external MCP timed out"),
+    ("external MCP request failed", "external MCP request failed"),
+    (
+        "external MCP response has no result",
+        "external MCP response has no result",
+    ),
+    (
+        "external MCP server stopped unexpectedly",
+        "external MCP stopped unexpectedly",
+    ),
+    (
+        "external MCP request exceeded the byte limit",
+        "external MCP request exceeded the byte limit",
+    ),
+    ("external MCP input failed", "external MCP input failed"),
+    (
+        "external MCP tool name is missing",
+        "external MCP tool name is missing",
+    ),
+    (
+        "external MCP server ID is invalid",
+        "external MCP server ID is invalid",
+    ),
+    (
+        "external MCP tool name is invalid",
+        "external MCP tool name is invalid",
+    ),
+    (
+        "external MCP tool schema is invalid",
+        "external MCP tool schema is invalid",
+    ),
+    (
+        "external MCP tool output exceeded the byte limit",
+        "external MCP tool output exceeded the byte limit",
+    ),
+    (
+        "external MCP structured output exceeded the byte limit",
+        "external MCP structured output exceeded the byte limit",
+    ),
+    (
+        "external MCP response exceeded the byte limit",
+        "external MCP response exceeded the byte limit",
+    ),
+    (
+        "external MCP HTTP URL is missing",
+        "external MCP HTTP URL is missing",
+    ),
+    (
+        "external MCP HTTP runtime is unavailable",
+        "external MCP HTTP runtime is unavailable",
+    ),
+    (
+        "external MCP HTTP client is unavailable",
+        "external MCP HTTP client is unavailable",
+    ),
+    (
+        "external MCP HTTP request state is unavailable",
+        "external MCP HTTP request state is unavailable",
+    ),
+    (
+        "external MCP HTTP session state is unavailable",
+        "external MCP HTTP session state is unavailable",
+    ),
+    (
+        "external MCP tool list pagination is invalid",
+        "external MCP tool list pagination is invalid",
+    ),
+    (
+        "external MCP session ID is invalid",
+        "external MCP session ID is invalid",
+    ),
+    (
+        "external MCP credential is invalid",
+        "external MCP credential is invalid",
+    ),
+    (
+        "external MCP session expired",
+        "external MCP session expired",
+    ),
+    (
+        "external MCP HTTP request failed",
+        "external MCP HTTP request failed",
+    ),
+    (
+        "external MCP response ID is invalid",
+        "external MCP response ID is invalid",
+    ),
+    (
+        "external MCP HTTP response failed",
+        "external MCP HTTP response failed",
+    ),
+    (
+        "external MCP SSE response is malformed",
+        "external MCP SSE response is malformed",
+    ),
+];
+
 pub(crate) fn redacted_error(error: &anyhow::Error) -> String {
     let text = error.to_string();
+    for &(pattern, diagnostic) in SPECIFIC_REDACTION_REASONS {
+        if text.contains(pattern) {
+            return diagnostic.to_owned();
+        }
+    }
     for allowed in [
         "sign-in required",
         "unavailable",
         "timed out",
         "cancelled",
         "too many tools",
+        "tool namespace collision",
         "malformed",
         "byte limit",
         "invalid",
@@ -480,8 +678,8 @@ mod tests {
     #[cfg(unix)]
     use super::StdioMcpClient;
     use super::{
-        StdioMcpLimits, parse_tool, parse_tool_output, read_frame, redacted_error,
-        register_stdio_servers,
+        MAX_TOOL_DESCRIPTION_BYTES, StdioMcpLimits, parse_tool, parse_tool_output, parse_tools,
+        read_frame, redacted_error, register_stdio_servers,
     };
 
     const ENVIRONMENT_TEST_CHILD: &str = "CRUMB_MCP_ENVIRONMENT_TEST_CHILD";
@@ -619,6 +817,47 @@ mod tests {
     }
 
     #[test]
+    fn discovery_keeps_real_world_descriptions_and_skips_only_unusable_tools() {
+        let multi_line = parse_tool(&json!({
+            "name": "ListIssues",
+            "description": "List issues.\n\nArgs:\n\tteam: the team\u{1b}[31m"
+        }))
+        .expect("multi-line description is accepted");
+        assert_eq!(
+            multi_line.description,
+            "List issues.\n\nArgs:\n\tteam: the team [31m"
+        );
+        let long = parse_tool(&json!({"name": "Search", "description": "é".repeat(3000)}))
+            .expect("long description is cut, not rejected");
+        assert!(long.description.len() <= MAX_TOOL_DESCRIPTION_BYTES);
+        assert!(long.description.ends_with('…'));
+
+        let page = [
+            json!({"name": "ok"}),
+            json!({"name": "../../escape"}),
+            json!({"name": "huge", "inputSchema": {"description": "x".repeat(20_000)}}),
+        ];
+        let names = parse_tools(&page)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["ok"]);
+    }
+
+    #[test]
+    fn discovery_keeps_annotation_hints() {
+        let read = parse_tool(&json!({
+            "name": "get_issue",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false}
+        }))
+        .expect("tool parses");
+        assert_eq!(read.hints.read_only, Some(true));
+        assert_eq!(read.hints.destructive, Some(false));
+        let bare = parse_tool(&json!({"name": "list"})).expect("tool parses");
+        assert!(bare.hints.is_empty());
+    }
+
+    #[test]
     fn output_and_frames_are_bounded() {
         assert!(
             parse_tool_output(&json!({"content":[{"type":"text","text":"too large"}]}), 4).is_err()
@@ -630,6 +869,203 @@ mod tests {
     fn diagnostics_never_echo_child_details() {
         let error = anyhow::anyhow!("external MCP returned malformed JSON: secret payload");
         assert_eq!(redacted_error(&error), "external MCP malformed");
+    }
+
+    #[test]
+    fn diagnostics_report_tool_namespace_collisions_distinctly() {
+        let error = anyhow::anyhow!("external MCP tool namespace collision");
+        assert_eq!(
+            redacted_error(&error),
+            "external MCP tool namespace collision"
+        );
+
+        let detailed = anyhow::anyhow!("external MCP tool namespace collision: secret_tool");
+        assert_eq!(
+            redacted_error(&detailed),
+            "external MCP tool namespace collision"
+        );
+    }
+
+    const REDACTION_CASES: &[(&str, &str)] = &[
+        // client.rs
+        (
+            "external MCP recursive launch is invalid",
+            "external MCP recursive launch is invalid",
+        ),
+        (
+            "external MCP tool namespace collision",
+            "external MCP tool namespace collision",
+        ),
+        (
+            "MCP limits must be positive",
+            "external MCP limits must be positive",
+        ),
+        (
+            "external MCP server is unavailable",
+            "external MCP server is unavailable",
+        ),
+        (
+            "external MCP stdin unavailable",
+            "external MCP stdin unavailable",
+        ),
+        (
+            "external MCP stdout unavailable",
+            "external MCP stdout unavailable",
+        ),
+        (
+            "external MCP returned malformed JSON",
+            "external MCP malformed",
+        ),
+        (
+            "failed to start external MCP response reader",
+            "external MCP response reader failed",
+        ),
+        (
+            "external MCP protocol version is invalid",
+            "external MCP protocol version is invalid",
+        ),
+        (
+            "external MCP tool list is malformed",
+            "external MCP tool list is malformed",
+        ),
+        (
+            "external MCP advertised too many tools",
+            "external MCP too many tools",
+        ),
+        (
+            "external MCP request state is unavailable",
+            "external MCP request state is unavailable",
+        ),
+        ("external MCP request cancelled", "external MCP cancelled"),
+        ("external MCP request timed out", "external MCP timed out"),
+        (
+            "external MCP response state is unavailable",
+            "external MCP response state is unavailable",
+        ),
+        ("external MCP request failed", "external MCP request failed"),
+        (
+            "external MCP response has no result",
+            "external MCP response has no result",
+        ),
+        (
+            "external MCP server stopped unexpectedly",
+            "external MCP stopped unexpectedly",
+        ),
+        (
+            "external MCP request exceeded the byte limit",
+            "external MCP request exceeded the byte limit",
+        ),
+        ("external MCP input failed", "external MCP input failed"),
+        (
+            "external MCP input state is unavailable",
+            "external MCP input state is unavailable",
+        ),
+        (
+            "external MCP tool name is missing",
+            "external MCP tool name is missing",
+        ),
+        (
+            "external MCP server ID is invalid",
+            "external MCP server ID is invalid",
+        ),
+        (
+            "external MCP tool name is invalid",
+            "external MCP tool name is invalid",
+        ),
+        (
+            "external MCP tool schema is invalid",
+            "external MCP tool schema is invalid",
+        ),
+        (
+            "external MCP tool output exceeded the byte limit",
+            "external MCP tool output exceeded the byte limit",
+        ),
+        (
+            "external MCP structured output exceeded the byte limit",
+            "external MCP structured output exceeded the byte limit",
+        ),
+        (
+            "external MCP response exceeded the byte limit",
+            "external MCP response exceeded the byte limit",
+        ),
+        // http_client.rs
+        (
+            "external MCP HTTP URL is missing",
+            "external MCP HTTP URL is missing",
+        ),
+        (
+            "external MCP HTTP runtime is unavailable",
+            "external MCP HTTP runtime is unavailable",
+        ),
+        (
+            "external MCP HTTP client is unavailable",
+            "external MCP HTTP client is unavailable",
+        ),
+        (
+            "external MCP HTTP request state is unavailable",
+            "external MCP HTTP request state is unavailable",
+        ),
+        (
+            "external MCP tool list pagination is invalid",
+            "external MCP tool list pagination is invalid",
+        ),
+        (
+            "external MCP HTTP session state is unavailable",
+            "external MCP HTTP session state is unavailable",
+        ),
+        (
+            "external MCP HTTP request failed",
+            "external MCP HTTP request failed",
+        ),
+        (
+            "external MCP HTTP request failed with status 502",
+            "external MCP HTTP request failed",
+        ),
+        (
+            "external MCP session ID is invalid",
+            "external MCP session ID is invalid",
+        ),
+        (
+            "external MCP credential is invalid",
+            "external MCP credential is invalid",
+        ),
+        (
+            "external MCP session expired",
+            "external MCP session expired",
+        ),
+        (
+            "external MCP response ID is invalid",
+            "external MCP response ID is invalid",
+        ),
+        (
+            "external MCP HTTP response failed",
+            "external MCP HTTP response failed",
+        ),
+        (
+            "external MCP SSE response is malformed",
+            "external MCP SSE response is malformed",
+        ),
+        // Unrecognized credential / external errors remain redacted
+        (
+            "credential super-secret-value is missing",
+            "external MCP unavailable",
+        ),
+    ];
+
+    #[test]
+    fn diagnostics_preserve_distinct_crumb_failure_reasons() {
+        for &(raw, expected) in REDACTION_CASES {
+            let error = anyhow::anyhow!("{raw}");
+            assert_eq!(redacted_error(&error), expected, "raw error: {raw}");
+
+            let with_secret = anyhow::anyhow!("{raw}: super-secret-detail");
+            assert_eq!(
+                redacted_error(&with_secret),
+                expected,
+                "raw error with secret: {raw}"
+            );
+            assert!(!redacted_error(&with_secret).contains("super-secret-detail"));
+        }
     }
 
     #[cfg(unix)]
