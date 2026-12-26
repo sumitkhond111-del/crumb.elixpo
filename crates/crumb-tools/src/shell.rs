@@ -17,6 +17,8 @@ use crumb_optimize::{OptimizationPipeline, OptimizationResult};
 use serde_json::{Value, json};
 
 use crate::bounded_text;
+use crate::network_proxy::{CommandNetwork, NetworkProxy, Refusal, proxy_environment};
+use crate::sandbox::NetworkAccess;
 
 const RUN_SHELL: &str = "run_shell";
 /// The same shell without the OS sandbox; every call needs the user's
@@ -41,6 +43,14 @@ pub struct AgentShellConfig {
     /// (`crumb __sandbox-exec`): writes are limited to the workspace,
     /// temporary directories and toolchain caches. `None` runs unconfined.
     pub sandbox: Option<PathBuf>,
+    /// Directories the user added with `/add-dir` (canonical). The sandbox
+    /// lets commands write there just as in the workspace; nothing else
+    /// about the command changes.
+    pub additional_directories: Vec<PathBuf>,
+    /// What commands may connect to (`permissions.network`), enforced
+    /// inside the sandbox (Linux 6.7 or later, and macOS). It has no effect
+    /// without `sandbox`.
+    pub network: CommandNetwork,
     pub max_output_bytes: usize,
     pub timeout: Duration,
 }
@@ -217,12 +227,7 @@ fn rewrite_arguments(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    if !config.inherit_environment {
-        process.env_clear();
-    }
-    if let Some(path) = &config.path {
-        process.env("PATH", path);
-    }
+    apply_agent_environment(&mut process, config);
     let Ok(output) = process.output() else {
         return prepared;
     };
@@ -306,18 +311,16 @@ fn run_shell(
     }
     let timeout = requested_timeout(arguments, config.timeout)?;
     let started_at = SystemTime::now();
-    let mut process = shell_command(config, workspace, command);
+    let proxy = command_proxy(config)?;
+    let refusal_mark = proxy.as_deref().map(NetworkProxy::refusal_mark);
+    let mut process = shell_command(config, workspace, command, proxy.as_deref());
     process
         .current_dir(workspace)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if !config.inherit_environment {
-        process.env_clear();
-    }
-    if let Some(path) = &config.path {
-        process.env("PATH", path);
-    }
+    apply_agent_environment(&mut process, config);
+    apply_proxy_environment(&mut process, proxy.as_deref());
     configure_process_group(&mut process);
     let sandboxed = config.sandbox.is_some();
     let mut child = process
@@ -359,8 +362,10 @@ fn run_shell(
         thread::sleep(POLL_INTERVAL);
     };
 
-    let stdout = join_capture(stdout_reader)?;
-    let stderr = join_capture(stderr_reader)?;
+    let stopped_leftovers =
+        wait_for_output(&mut child, [&stdout_reader, &stderr_reader], cancellation);
+    let stdout = finish_capture(stdout_reader)?;
+    let stderr = finish_capture(stderr_reader)?;
     let stdout_text = String::from_utf8_lossy(&stdout.bytes).into_owned();
     let stderr_text = String::from_utf8_lossy(&stderr.bytes).into_owned();
 
@@ -372,9 +377,17 @@ fn run_shell(
         optimizer,
         config.max_output_bytes,
     )?;
-    if sandboxed && output.is_error && looks_blocked(&stderr_text) {
+    if stopped_leftovers {
         output.text.push('\n');
-        output.text.push_str(crate::sandbox::SANDBOX_HINT);
+        output.text.push_str(STOPPED_LEFTOVERS_NOTE);
+    }
+    if sandboxed {
+        append_sandbox_notes(
+            &mut output,
+            config,
+            &stderr_text,
+            proxy.as_deref().zip(refusal_mark),
+        );
     }
 
     Ok(ShellRunResult {
@@ -386,38 +399,269 @@ fn run_shell(
     })
 }
 
+/// How one experiment command ended, for a research loop.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExperimentRun {
+    /// The last `max_output_bytes` of standard output.
+    pub stdout: String,
+    /// The last `max_output_bytes` of standard error.
+    pub stderr: String,
+    /// The exit code, `signal`, or `timed_out`.
+    pub exit_status: String,
+    pub success: bool,
+    pub timed_out: bool,
+}
+
+/// Runs one fixed command the way `run_shell` does (same environment rules,
+/// sandbox launcher and process-group cleanup) and keeps the end of both
+/// streams, where experiment scripts print their final metric.
+///
+/// # Errors
+///
+/// Returns an error when the command cannot start or is cancelled.
+pub fn run_experiment_command(
+    config: &AgentShellConfig,
+    workspace: &Path,
+    command: &str,
+    cancellation: &CancellationToken,
+) -> Result<ExperimentRun> {
+    ensure_active(cancellation)?;
+    let proxy = command_proxy(config)?;
+    let mut process = shell_command(config, workspace, command, proxy.as_deref());
+    process
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_agent_environment(&mut process, config);
+    apply_proxy_environment(&mut process, proxy.as_deref());
+    configure_process_group(&mut process);
+    let mut child = process
+        .spawn()
+        .context("failed to start the experiment command")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("experiment stdout unavailable")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("experiment stderr unavailable")?;
+    let stdout_reader = capture(stdout, config.max_output_bytes, CapturePosition::Tail);
+    let stderr_reader = capture(stderr, config.max_output_bytes, CapturePosition::Tail);
+    let started = Instant::now();
+    let outcome = loop {
+        if cancellation.is_cancelled() {
+            terminate(&mut child);
+            child.wait().context("failed to reap the experiment")?;
+            break ProcessOutcome::Cancelled;
+        }
+        if started.elapsed() >= config.timeout {
+            terminate(&mut child);
+            child.wait().context("failed to reap the experiment")?;
+            break ProcessOutcome::TimedOut;
+        }
+        if let Some(status) = child
+            .try_wait()
+            .context("failed to inspect the experiment")?
+        {
+            break ProcessOutcome::Exited(status);
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+    wait_for_output(&mut child, [&stdout_reader, &stderr_reader], cancellation);
+    let stdout = finish_capture(stdout_reader)?;
+    let stderr = finish_capture(stderr_reader)?;
+    let (exit_status, success, timed_out) = match outcome {
+        ProcessOutcome::Cancelled => bail!("experiment cancelled"),
+        ProcessOutcome::TimedOut => ("timed_out".to_owned(), false, true),
+        ProcessOutcome::Exited(status) => (
+            status
+                .code()
+                .map_or_else(|| "signal".to_owned(), |code| code.to_string()),
+            status.success(),
+            false,
+        ),
+    };
+    Ok(ExperimentRun {
+        stdout: String::from_utf8_lossy(&stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr.bytes).into_owned(),
+        exit_status,
+        success,
+        timed_out,
+    })
+}
+
+/// Sets the environment of an agent-started process: nothing but `PATH`
+/// unless the user chose full access, and never a credential variable.
+pub(crate) fn apply_agent_environment(process: &mut Command, config: &AgentShellConfig) {
+    if config.inherit_environment {
+        remove_credential_variables(process);
+    } else {
+        process.env_clear();
+    }
+    if let Some(path) = &config.path {
+        process.env("PATH", path);
+    }
+}
+
+/// Removes the variables that look like credentials
+/// (`*_TOKEN`, `*_API_KEY`, …) from what `process` inherits and from what was
+/// set on it, keeping the rest of the environment.
+pub fn remove_credential_variables(process: &mut Command) {
+    let inherited = std::env::vars_os().map(|(name, _)| name);
+    let explicit = process
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_owned())
+        .collect::<Vec<_>>();
+    for name in inherited.chain(explicit) {
+        if name.to_str().is_none_or(is_credential_variable) {
+            process.env_remove(name);
+        }
+    }
+}
+
+/// Whether an environment variable name looks like it carries a credential:
+/// `GH_TOKEN`, `GITLAB_TOKEN`, any `*_TOKEN`, `*_API_KEY`, `*_SECRET`,
+/// `*PASSWORD` and the cloud access-key variables.
+pub(crate) fn is_credential_variable(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    [
+        "TOKEN",
+        "_API_KEY",
+        "APIKEY",
+        "_SECRET",
+        "SECRET_KEY",
+        "PASSWORD",
+        "PASSWD",
+        "_ACCESS_KEY",
+        "ACCESS_KEY_ID",
+        "_CREDENTIALS",
+        "_PAT",
+    ]
+    .iter()
+    .any(|suffix| name.ends_with(suffix))
+        || name.contains("_SECRET_")
+        || matches!(
+            name.as_str(),
+            "API_KEY" | "NETRC" | "GOOGLE_APPLICATION_CREDENTIALS" | "AWS_SHARED_CREDENTIALS_FILE"
+        )
+}
+
+/// Added to the sandbox hint when `permissions.network` restricts
+/// commands.
+const NETWORK_HINT: &str = "Outgoing connections are also limited by the user's permissions.network setting: with mode none nothing is reachable; with mode allowlist only the hosts the user allowed are, through the proxy in HTTPS_PROXY, and tools that ignore proxy variables (git over SSH, raw sockets) are refused. Only the user can change this.";
+
+/// Explains sandbox refusals in a sandboxed command's output: blocked
+/// writes or connections, and destinations the allowlist proxy refused
+/// since `refusals` (proxy and log mark) was taken.
+fn append_sandbox_notes(
+    output: &mut ToolOutput,
+    config: &AgentShellConfig,
+    stderr: &str,
+    refusals: Option<(&NetworkProxy, usize)>,
+) {
+    if output.is_error && crate::sandbox::looks_blocked(stderr) {
+        output.text.push('\n');
+        output.text.push_str(crate::sandbox::SANDBOX_HINT);
+        if let Some(hint) = crate::sandbox::dependency_cache_hint(stderr) {
+            output.text.push(' ');
+            output.text.push_str(&hint);
+        }
+        if config.network != CommandNetwork::Any {
+            output.text.push(' ');
+            output.text.push_str(NETWORK_HINT);
+        }
+    }
+    if let Some((proxy, mark)) = refusals {
+        let refused = proxy.refusals_since(mark);
+        if !refused.is_empty() {
+            output.text.push('\n');
+            output.text.push_str(&refusal_note(&refused));
+        }
+    }
+}
+
+/// Tells the model (and the user, in the transcript) which destinations the
+/// allowlist refused during a command, as `host:port` only.
+fn refusal_note(refused: &[Refusal]) -> String {
+    let list = refused
+        .iter()
+        .map(|refusal| {
+            if refusal.count > 1 {
+                format!("{} ({}×)", refusal.destination, refusal.count)
+            } else {
+                refusal.destination.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Note: the network allowlist (permissions.network) refused {list}. Only the user can allow a host, with `/permissions network allow <host>`; do not try to work around the proxy."
+    )
+}
+
+/// The session's allowlist proxy, when sandboxed commands use one. It is
+/// started on first use.
+///
+/// # Errors
+///
+/// Returns an error when the proxy cannot be started; the command must
+/// not run then, so the allowlist never silently turns into no limit.
+pub(crate) fn command_proxy(config: &AgentShellConfig) -> Result<Option<Arc<NetworkProxy>>> {
+    match (&config.sandbox, &config.network) {
+        (Some(_), CommandNetwork::Allowlist(rules)) => crate::network_proxy::session_proxy(rules)
+            .map(Some)
+            .context("could not start the network allowlist proxy"),
+        _ => Ok(None),
+    }
+}
+
+/// Points a sandboxed command at the allowlist proxy. Call after
+/// [`apply_agent_environment`], which may clear the environment.
+pub(crate) fn apply_proxy_environment(process: &mut Command, proxy: Option<&NetworkProxy>) {
+    if let Some(proxy) = proxy {
+        for (name, value) in proxy_environment(proxy.port()) {
+            process.env(name, value);
+        }
+    }
+}
+
 /// Builds the command for `command`, started through the sandbox launcher
-/// when one is configured.
-pub(crate) fn shell_command(config: &AgentShellConfig, workspace: &Path, command: &str) -> Command {
+/// when one is configured. `proxy` is the allowlist proxy from
+/// [`command_proxy`].
+pub(crate) fn shell_command(
+    config: &AgentShellConfig,
+    workspace: &Path,
+    command: &str,
+    proxy: Option<&NetworkProxy>,
+) -> Command {
     let arguments = config
         .arguments
         .iter()
         .cloned()
         .chain(std::iter::once(OsString::from(command)));
     if let Some(launcher) = &config.sandbox {
-        let mut process = Command::new(launcher);
-        process.args(crate::sandbox::wrapped_arguments(
-            &crate::sandbox::writable_paths(workspace),
+        let network = match (&config.network, proxy) {
+            (_, Some(proxy)) => NetworkAccess::Proxy(proxy.port()),
+            (CommandNetwork::Any, None) => NetworkAccess::Any,
+            // An allowlist without its proxy reaches nothing.
+            (CommandNetwork::None | CommandNetwork::Allowlist(_), None) => NetworkAccess::None,
+        };
+        crate::sandbox::sandboxed_command_networked(
+            launcher,
+            workspace,
+            &config.additional_directories,
+            network,
             &config.program,
             arguments,
-        ));
-        process
+        )
     } else {
         let mut process = Command::new(&config.program);
         process.args(arguments);
         process
     }
-}
-
-/// Whether a failure looks like a write the sandbox refused.
-fn looks_blocked(stderr: &str) -> bool {
-    [
-        "Permission denied",
-        "Read-only file system",
-        "Operation not permitted",
-    ]
-    .iter()
-    .any(|message| stderr.contains(message))
 }
 
 fn finish_shell_output(
@@ -577,6 +821,51 @@ fn capture(
             }
         }
     })
+}
+
+/// After the shell exits, background processes it started (`server &`) can
+/// keep its output pipes open, and reading until end of file would then wait
+/// for them forever. They get [`OUTPUT_DRAIN_GRACE`] to finish, or none once
+/// the turn is cancelled; then the command's process group is stopped, and a
+/// reader still blocked after [`ABANDON_GRACE`] (a process that left the
+/// group) is abandoned. Returns whether leftover processes were stopped.
+fn wait_for_output(
+    child: &mut Child,
+    readers: [&JoinHandle<io::Result<CapturedStream>>; 2],
+    cancellation: &CancellationToken,
+) -> bool {
+    let started = Instant::now();
+    let mut stopped_at: Option<Instant> = None;
+    while !readers.iter().all(|reader| reader.is_finished()) {
+        if stopped_at.is_none()
+            && (cancellation.is_cancelled() || started.elapsed() >= OUTPUT_DRAIN_GRACE)
+        {
+            terminate(child);
+            stopped_at = Some(Instant::now());
+        }
+        if stopped_at.is_some_and(|at| at.elapsed() >= ABANDON_GRACE) {
+            break;
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+    stopped_at.is_some()
+}
+
+const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+const ABANDON_GRACE: Duration = Duration::from_millis(500);
+const STOPPED_LEFTOVERS_NOTE: &str = "note: background processes started by this command kept its output open and were stopped; use start_background for long-running processes";
+
+/// Joins a reader that finished; one still blocked is left behind with
+/// whatever it had not yet handed over.
+fn finish_capture(reader: JoinHandle<io::Result<CapturedStream>>) -> Result<CapturedStream> {
+    if reader.is_finished() {
+        join_capture(reader)
+    } else {
+        Ok(CapturedStream {
+            bytes: Vec::new(),
+            truncated: true,
+        })
+    }
 }
 
 fn join_capture(reader: JoinHandle<io::Result<CapturedStream>>) -> Result<CapturedStream> {
@@ -801,7 +1090,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crumb_agent::{
         AgentMode, ApprovalBroker, ApprovalDecision, ApprovalRequest, CancellationToken,
@@ -811,7 +1100,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AgentShellConfig, accepted_rewrite, normalize_shell_command, register_shell_tool,
+        AgentShellConfig, STOPPED_LEFTOVERS_NOTE, accepted_rewrite, apply_agent_environment,
+        is_credential_variable, normalize_shell_command, register_shell_tool,
         register_shell_tool_with_optimizer,
     };
 
@@ -870,6 +1160,8 @@ mod tests {
             command_rewriter: None,
             inherit_environment: false,
             sandbox: None,
+            additional_directories: Vec::new(),
+            network: super::CommandNetwork::Any,
             max_output_bytes: 256,
             timeout,
         }
@@ -896,6 +1188,77 @@ mod tests {
         )
         .expect("optimized shell tool is registered");
         host
+    }
+
+    #[test]
+    fn sandboxed_commands_get_the_network_rule_and_the_proxy_environment() {
+        use std::collections::HashMap;
+        use std::ffi::OsStr;
+
+        let workspace = tempfile::tempdir().expect("workspace");
+        let arguments = |process: &std::process::Command| {
+            process
+                .get_args()
+                .map(ToOwned::to_owned)
+                .collect::<Vec<OsString>>()
+        };
+        let mut config = config(Duration::from_secs(5));
+        config.network = super::CommandNetwork::Allowlist(vec![
+            crumb_agent::NetworkRule::parse("crates.io").expect("valid"),
+        ]);
+        // Unsandboxed commands (full access, run_shell_outside_sandbox) get
+        // no proxy.
+        assert!(super::command_proxy(&config).expect("no proxy").is_none());
+
+        config.sandbox = Some(PathBuf::from("/usr/bin/crumb"));
+        // Without its proxy an allowlist reaches nothing.
+        let unproxied = super::shell_command(&config, workspace.path(), "true", None);
+        assert!(arguments(&unproxied).contains(&OsString::from("--no-network")));
+
+        let proxy = crate::NetworkProxy::start(Vec::new()).expect("proxy starts");
+        let mut process = super::shell_command(&config, workspace.path(), "true", Some(&proxy));
+        let wrapped = arguments(&process);
+        let flag = wrapped
+            .iter()
+            .position(|argument| argument == "--network-proxy")
+            .expect("proxy flag");
+        assert_eq!(wrapped[flag + 1], OsString::from(proxy.port().to_string()));
+        super::apply_agent_environment(&mut process, &config);
+        super::apply_proxy_environment(&mut process, Some(&proxy));
+        let environment = process.get_envs().collect::<HashMap<_, _>>();
+        let url = format!("http://127.0.0.1:{}", proxy.port());
+        assert_eq!(
+            environment[OsStr::new("HTTPS_PROXY")],
+            Some(OsStr::new(&url))
+        );
+        assert_eq!(environment[OsStr::new("NO_PROXY")], Some(OsStr::new("")));
+
+        config.network = super::CommandNetwork::Any;
+        let open = super::shell_command(&config, workspace.path(), "true", None);
+        assert!(
+            !arguments(&open)
+                .iter()
+                .any(|argument| argument == "--no-network" || argument == "--network-proxy")
+        );
+    }
+
+    #[test]
+    fn refusal_notes_list_destinations_only() {
+        let note = super::refusal_note(&[
+            crate::Refusal {
+                destination: "example.com:443".to_owned(),
+                count: 2,
+            },
+            crate::Refusal {
+                destination: "evil.test:80".to_owned(),
+                count: 1,
+            },
+        ]);
+        assert!(
+            note.contains("refused example.com:443 (2×), evil.test:80."),
+            "{note}"
+        );
+        assert!(note.contains("/permissions network allow"));
     }
 
     #[test]
@@ -994,6 +1357,65 @@ mod tests {
         assert!(output.text.contains("PATH=/usr/bin:/bin"));
         assert!(!output.text.contains("HOME="));
         assert!(output.text.len() <= 256);
+    }
+
+    #[test]
+    fn credential_variables_are_recognised() {
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GITLAB_TOKEN",
+            "CI_JOB_TOKEN",
+            "OPENAI_API_KEY",
+            "pollinations_api_key",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SESSION_TOKEN",
+            "PGPASSWORD",
+            "CLIENT_SECRET",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+        ] {
+            assert!(is_credential_variable(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "HOME",
+            "CARGO_HOME",
+            "TERM",
+            "LANG",
+            "EDITOR",
+            "RUSTUP_TOOLCHAIN",
+        ] {
+            assert!(!is_credential_variable(name), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_access_commands_never_receive_token_variables() {
+        let mut config = config(Duration::from_secs(1));
+        config.inherit_environment = true;
+        let mut process = std::process::Command::new("/bin/sh");
+        process
+            .args([
+                "-c",
+                "printf %s \"${CRUMB_TEST_TOKEN:-unset}:${HOME:+home}\"",
+            ])
+            .env("CRUMB_TEST_TOKEN", "secret");
+        apply_agent_environment(&mut process, &config);
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_none_or(is_credential_variable) {
+                assert!(
+                    process
+                        .get_envs()
+                        .any(|(removed, value)| removed == name && value.is_none()),
+                    "{} is removed",
+                    name.to_string_lossy()
+                );
+            }
+        }
+        let output = process.output().expect("shell runs");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset:home");
     }
 
     #[cfg(unix)]
@@ -1102,6 +1524,25 @@ mod tests {
             .expect_err("cancelled command returns a typed error");
         assert_eq!(error.kind, ToolCallErrorKind::Cancelled);
     }
+    #[cfg(unix)]
+    #[test]
+    fn background_processes_holding_output_do_not_hang_the_command() {
+        let host = host(Duration::from_secs(30));
+        let started = Instant::now();
+        let output = host
+            .call(
+                "run_shell",
+                &json!({"command":"sleep 30 & echo started"}),
+                AgentMode::Auto,
+                &AllowOnce,
+                &CancellationToken::default(),
+            )
+            .expect("command returns");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(output.text.contains("started"), "{}", output.text);
+        assert!(output.text.contains(STOPPED_LEFTOVERS_NOTE));
+    }
+
     #[cfg(unix)]
     #[test]
     fn diagnose_last_failure_reports_nothing_before_any_failure() {

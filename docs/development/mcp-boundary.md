@@ -32,6 +32,13 @@ third-party annotations never change Crumb's risk class or approval decision.
   reject the server instead of replacing an existing capability.
 - STDIO tools are classified as process execution. Streamable HTTP tools are
   classified as network access. Publisher annotations cannot lower either risk.
+  Crumb keeps a tool's `readOnlyHint` and `destructiveHint` only to leave
+  tools out of unattended turns (see
+  [mcp-connectors.md](mcp-connectors.md#connectors-in-unattended-turns)).
+- Remote discovery follows `nextCursor` pages (at most 64, no repeated
+  cursor); the tool limit counts every page.
+- A remote `404` to a request carrying `Mcp-Session-Id` means the session is
+  gone: the client initializes a new session and sends the request once more.
 - Discovery count, schema, frame, response, startup, request, and shutdown
   limits are enforced before results reach the model.
 - Cancellation reaches active local and remote requests. Local children are
@@ -45,9 +52,9 @@ Remote servers that follow the MCP authorization specification sign in with
 OAuth instead of a stored credential:
 
 ```sh
-crumb mcp add linear https://mcp.linear.app/mcp   # writes .crumb/agent.json
-crumb mcp login linear                            # opens the browser
-crumb mcp list                                    # shows each server's sign-in
+crumb mcp add linear       # known server, or: crumb mcp add <id> <url>
+crumb mcp login linear     # opens the browser
+crumb mcp list             # shows each server's sign-in
 crumb mcp logout linear
 ```
 
@@ -60,20 +67,35 @@ HTTP server. The configuration never holds tokens; a server cannot combine
 - An unauthenticated `initialize` yields the `WWW-Authenticate` challenge;
   protected resource metadata (RFC 9728) must name the same origin and cover
   the server URL, and authorization server metadata (RFC 8414 or OpenID
-  discovery) must echo its issuer and support PKCE `S256`.
-- The client registers dynamically (RFC 7591) as a public client, or, when the
-  server supports client ID metadata documents, uses
+  discovery) must echo its issuer and support PKCE `S256`. The `resource`
+  parameter is sent exactly as the metadata spells it.
+- A server that answers `initialize` without a token can still be signed in
+  to when it publishes resource metadata (Hugging Face, Context7); otherwise
+  `login` reports that no sign-in is needed. A server that requires a token
+  but publishes no resource metadata (the 2025-03-26 specification, such as
+  Atlassian) uses its own origin as the authorization server.
+- The client registers dynamically (RFC 7591) as a public client. Servers that
+  only accept confidential clients (GitLab, Supabase) get
+  `client_secret_basic` or `client_secret_post`, and the issued secret is
+  stored with the grant. When dynamic registration is unavailable and the
+  server supports client ID metadata documents, Crumb uses
   `https://crumb.elixpo.com/oauth/client-metadata.json` as its client ID.
 - The browser returns to a one-shot `127.0.0.1` listener on a random port
   (RFC 8252). `state`, the PKCE verifier, the `resource` indicator (RFC 8707),
   and `iss` (RFC 9207) are all checked.
 - The grant is stored in the operating system keyring under
-  `mcp-oauth:<canonical server URL>`; a grant for another URL is never sent.
+  `mcp-oauth:<canonical server URL>`. Where there is no keyring (headless
+  Linux, the Debian build) it goes to `~/.crumb/mcp-oauth/<sha256>.json`,
+  created 0600 in a 0700 directory; a file others can read is refused. A
+  grant for another URL is never sent.
 
 At runtime the access token is refreshed shortly before it expires and once
 after a `401`. A server whose sign-in is missing or revoked is skipped with the
-diagnostic `external MCP sign-in required · run crumb mcp login <id>`; it never
+diagnostic ``external MCP sign-in required · run `crumb mcp login <id>` ``; it never
 blocks the terminal or the rest of the turn.
+
+Which servers Crumb supports, and how a new one is added, is tracked in
+[mcp-connectors.md](mcp-connectors.md).
 
 ## Workspace reads
 
@@ -96,6 +118,35 @@ or overwrites a later user change. `/review` shows bounded file summaries before
 diffs, accepts per-file or all-pending decisions, and exports stable JSON.
 Review comments stay only in process memory and are consumed by the next agent
 turn. `crumb review export <id|all>` provides prompt-free JSON for automation.
+
+## Notebooks
+
+`read_file` shows a Jupyter notebook (`.ipynb`, nbformat 4) as numbered cells
+instead of raw JSON. Each cell lists its index, type (code, markdown or raw),
+id when it has one, execution count and source. Outputs are summarised: text
+is cut to 40 lines or 2,000 bytes, images and other rich outputs become a
+placeholder such as `[image/png output, 12 KB]`, and errors show their name
+and value without the traceback. The usual output limit still applies. Pass
+`raw: true`, or an `offset_bytes`, to read the JSON itself.
+
+`notebook_edit` changes one cell, named by `cell_index` (0-based) or
+`cell_id`:
+
+- `replace` (the default) sets the cell's source, and may change its
+  `cell_type`. Editing a code cell clears its outputs and execution count, as
+  Jupyter does.
+- `insert` adds a cell at `cell_index` (0 to the cell count; leaving it out
+  appends) or after `cell_id`. It needs `cell_type`. New cells get an id in
+  nbformat 4.5 notebooks.
+- `delete` removes the cell.
+
+Everything outside the edited cell is kept byte for byte: metadata, other
+cells and their outputs, indentation, key order and the final newline. Only
+the changed values are rewritten, in the notebook's own indent with sorted
+keys, as nbformat writes them. `notebook_edit` is a `write_workspace` tool like
+`edit_file`: it asks for approval, stays inside the workspace, records a
+checkpoint, and can be undone with `/rewind`. The terminal shows its diff as
+cell text; editors connected over ACP get the file's JSON.
 
 ## Isolated shell
 
