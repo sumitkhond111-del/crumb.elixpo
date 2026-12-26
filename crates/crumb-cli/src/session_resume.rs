@@ -17,7 +17,7 @@ use serde_json::Value;
 
 const CONVERSATION: &str = "conversation.json";
 const INTERRUPTED: &str = "interrupted.json";
-const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_REQUEST_CHARS: usize = 2_000;
 
 /// A turn that started but never recorded its end.
@@ -28,7 +28,7 @@ pub(crate) struct InterruptedTurn {
 }
 
 /// Redacts secret-looking lines, keeping the text's own line endings.
-fn redact(text: &str) -> String {
+pub(crate) fn redact(text: &str) -> String {
     let mut redacted = redact_sensitive_text(text).0;
     if !text.ends_with('\n') && redacted.ends_with('\n') {
         redacted.pop();
@@ -57,6 +57,7 @@ pub(crate) fn save_conversation(folder: &Path, snapshot: &ConversationSnapshot) 
             .iter()
             .map(|reference| redact(reference))
             .collect(),
+        summary: snapshot.summary.as_deref().map(redact),
     };
     write_private(&folder.join(CONVERSATION), &serde_json::to_vec(&redacted)?)
 }
@@ -280,6 +281,7 @@ mod tests {
             }],
             action_facts: vec!["edited src/main.rs".to_owned()],
             artifact_references: Vec::new(),
+            summary: Some("Pushed with ghp_abcdefghijklmnopqrstuvwxyz0123456789.".to_owned()),
         };
         save_conversation(folder.path(), &snapshot).expect("saved");
         let loaded = load_conversation(folder.path()).expect("loaded");
@@ -290,6 +292,8 @@ mod tests {
                 .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789")
         );
         assert_eq!(loaded.action_facts, snapshot.action_facts);
+        let summary = loaded.summary.expect("summary kept");
+        assert!(!summary.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
